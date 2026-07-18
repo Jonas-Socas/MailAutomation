@@ -1,12 +1,15 @@
 import AppKit
 import Foundation
 
+/// A request to create a new draft in Apple Mail.
 public struct DraftRequest: Sendable {
+    /// Sender address. Pass an empty string to let Mail use the default account.
     public let sender: String
     public let to: [String]
     public let cc: [String]
     public let bcc: [String]
     public let subject: String
+    /// Body as HTML. It is converted to styled text (font, size, color) in the draft.
     public let htmlContent: String
 
     public init(sender: String, to: [String], cc: [String], bcc: [String], subject: String, htmlContent: String) {
@@ -19,13 +22,30 @@ public struct DraftRequest: Sendable {
     }
 }
 
-public struct StyledRun: Sendable {
-    public let text: String
-    public let fontName: String?
-    public let fontSize: CGFloat?
-    public let color: (Int, Int, Int)?
+/// An RGB color using AppleScript's 16-bit component scale (0–65535 per channel).
+public struct RGBColor: Hashable, Sendable {
+    public let red: Int
+    public let green: Int
+    public let blue: Int
 
-    public init(text: String, fontName: String?, fontSize: CGFloat?, color: (Int, Int, Int)?) {
+    public init(red: Int, green: Int, blue: Int) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+    }
+}
+
+/// A contiguous piece of text sharing the same styling attributes.
+public struct StyledRun: Hashable, Sendable {
+    public let text: String
+    /// PostScript font name, only set when the run is bold or italic.
+    public let fontName: String?
+    /// Point size, only set when it differs from the default body size.
+    public let fontSize: CGFloat?
+    /// Foreground color, only set when it differs from plain black.
+    public let color: RGBColor?
+
+    public init(text: String, fontName: String?, fontSize: CGFloat?, color: RGBColor?) {
         self.text = text
         self.fontName = fontName
         self.fontSize = fontSize
@@ -43,15 +63,29 @@ public enum MailError: LocalizedError, Sendable {
     }
 }
 
+/// Automates Apple Mail through AppleScript: lists configured accounts and
+/// creates rich-text drafts from HTML content.
+///
+/// - Important: Call this service from the main thread. Both `NSAppleScript`
+///   and the HTML importer used by ``extractStyledRuns(from:)`` are not
+///   thread-safe off the main thread.
+/// - Note: The first AppleScript call triggers macOS's automation consent
+///   prompt ("wants to control Mail"). If the user denies it, calls throw
+///   ``MailError/scriptFailed(_:)``.
 public final class MailAutomationService: MailAutomationProtocol {
+
+    /// Default body size assumed by Mail; runs at this size don't emit a size command.
+    private static let defaultFontSize: CGFloat = 12
 
     public init() {}
 
     // MARK: - Fetch Mail Accounts
 
-    public func fetchAccounts() -> [MailAccount] {
-        let script = buildFetchAccountsScript()
-        guard let output = try? executeAppleScript(script), !output.isEmpty else { return [] }
+    /// Returns the accounts configured in Mail, grouped by account name.
+    /// - Throws: ``MailError/scriptFailed(_:)`` if the script fails
+    ///   (e.g. automation permission was denied).
+    public func fetchAccounts() throws -> [MailAccount] {
+        let output = try executeAppleScript(buildFetchAccountsScript()) ?? ""
 
         var accountsDict: [String: [String]] = [:]
         for line in output.components(separatedBy: "\n") where !line.isEmpty {
@@ -66,9 +100,14 @@ public final class MailAutomationService: MailAutomationProtocol {
 
     // MARK: - Create Draft
 
-    public func createDraft(_ request: DraftRequest) throws {
+    /// Creates a new draft in Mail from the given request.
+    /// - Parameter visible: When `true` (the default), the compose window opens
+    ///   and Mail comes to the foreground. When `false`, Mail stays in the
+    ///   background and the draft is saved directly to the Drafts mailbox.
+    /// - Throws: ``MailError/scriptFailed(_:)`` if the script fails.
+    public func createDraft(_ request: DraftRequest, visible: Bool = true) throws {
         let runs = extractStyledRuns(from: request.htmlContent)
-        let script = buildDraftScript(request, runs: runs)
+        let script = buildDraftScript(request, runs: runs, visible: visible)
         try executeAppleScript(script)
     }
 
@@ -90,15 +129,24 @@ public final class MailAutomationService: MailAutomationProtocol {
         """
     }
 
-    public func buildDraftScript(_ request: DraftRequest, runs: [StyledRun]) -> String {
+    public func buildDraftScript(_ request: DraftRequest, runs: [StyledRun], visible: Bool) -> String {
+        // Normalize line endings so the character offsets computed below match
+        // the characters Mail ends up with in the message content.
+        let runs = runs.map {
+            StyledRun(text: $0.text.normalizedLineEndings,
+                      fontName: $0.fontName, fontSize: $0.fontSize, color: $0.color)
+        }
+
         let plainText = runs.map(\.text).joined()
         let escapedSubject = request.subject.escapedForAppleScript
         let escapedBody = plainText.escapedForAppleScript
 
         var lines: [String] = []
         lines.append("tell application \"Mail\"")
-        lines.append("    activate")
-        lines.append("    set newMsg to make new outgoing message with properties {subject:\"\(escapedSubject)\", content:\"\(escapedBody)\", visible:true}")
+        if visible {
+            lines.append("    activate")
+        }
+        lines.append("    set newMsg to make new outgoing message with properties {subject:\"\(escapedSubject)\", content:\"\(escapedBody)\", visible:\(visible.description)}")
 
         if !request.sender.isEmpty {
             lines.append("    set sender of newMsg to \"\(request.sender.escapedForAppleScript)\"")
@@ -130,13 +178,19 @@ public final class MailAutomationService: MailAutomationProtocol {
                 lines.append("    set font of characters \(startIdx) thru \(endIdx) of content of newMsg to \"\(font)\"")
             }
             if let size = run.fontSize {
-                lines.append("    set size of characters \(startIdx) thru \(endIdx) of content of newMsg to \(Int(size))")
+                lines.append("    set size of characters \(startIdx) thru \(endIdx) of content of newMsg to \(Int(size.rounded()))")
             }
-            if let (r, g, b) = run.color {
-                lines.append("    set color of characters \(startIdx) thru \(endIdx) of content of newMsg to {\(r), \(g), \(b)}")
+            if let color = run.color {
+                lines.append("    set color of characters \(startIdx) thru \(endIdx) of content of newMsg to {\(color.red), \(color.green), \(color.blue)}")
             }
 
             charIndex += runLength
+        }
+
+        // An invisible outgoing message is discarded when the script ends
+        // unless it is explicitly saved to the Drafts mailbox.
+        if !visible {
+            lines.append("    save newMsg")
         }
 
         lines.append("end tell")
@@ -147,11 +201,14 @@ public final class MailAutomationService: MailAutomationProtocol {
 
     // MARK: - HTML → Styled Runs
 
+    /// Converts HTML into a flat list of styled runs (text + font/size/color).
+    ///
+    /// Falls back to a tag-stripped plain-text run if the HTML can't be parsed.
     public func extractStyledRuns(from html: String) -> [StyledRun] {
         guard let data = html.data(using: .utf8),
               let attrStr = NSAttributedString(html: data, documentAttributes: nil) else {
-            return [StyledRun(text: html.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression),
-                              fontName: nil, fontSize: nil, color: nil)]
+            let plain = html.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            return [StyledRun(text: plain, fontName: nil, fontSize: nil, color: nil)]
         }
 
         var runs: [StyledRun] = []
@@ -162,7 +219,7 @@ public final class MailAutomationService: MailAutomationProtocol {
 
             var fontName: String?
             var fontSize: CGFloat?
-            var color: (Int, Int, Int)?
+            var color: RGBColor?
 
             if let font = attrs[.font] as? NSFont {
                 let traits = NSFontManager.shared.traits(of: font)
@@ -173,19 +230,18 @@ public final class MailAutomationService: MailAutomationProtocol {
                     fontName = font.fontName
                 }
 
-                if font.pointSize != 12 {
+                if font.pointSize != Self.defaultFontSize {
                     fontSize = font.pointSize
                 }
             }
 
-            if let nsColor = attrs[.foregroundColor] as? NSColor {
-                if let rgb = nsColor.usingColorSpace(.sRGB) {
-                    let r = Int(rgb.redComponent * 65535)
-                    let g = Int(rgb.greenComponent * 65535)
-                    let b = Int(rgb.blueComponent * 65535)
-                    if !(r == 0 && g == 0 && b == 0) {
-                        color = (r, g, b)
-                    }
+            if let nsColor = attrs[.foregroundColor] as? NSColor,
+               let rgb = nsColor.usingColorSpace(.sRGB) {
+                let r = Int((rgb.redComponent * 65535).rounded())
+                let g = Int((rgb.greenComponent * 65535).rounded())
+                let b = Int((rgb.blueComponent * 65535).rounded())
+                if !(r == 0 && g == 0 && b == 0) {
+                    color = RGBColor(red: r, green: g, blue: b)
                 }
             }
 
@@ -206,7 +262,7 @@ public final class MailAutomationService: MailAutomationProtocol {
         if let error = error {
             let message = error[NSAppleScript.errorBriefMessage] as? String
                 ?? error[NSAppleScript.errorMessage] as? String
-                ?? "Error desconocido de AppleScript"
+                ?? "Unknown AppleScript error"
             throw MailError.scriptFailed(message)
         }
 
